@@ -1,0 +1,9 @@
+<<<<<<< Updated upstream
+#gitignore
+.vs/
+
+
+=======
+.vs/
+>>>>>>> Stashed changes
+x64/
