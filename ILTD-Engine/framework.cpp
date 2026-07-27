@@ -189,6 +189,18 @@ bool framework::initialize() {
     //skinned_meshes[0]->append_animation(".\\resources\\AimTest\\AimTest.fbx", 0);
     //OutputDebugStringW(L"[Engine] about to call on_initialized\n");
     //CreateCube();
+#ifdef USE_IMGUI
+    // initialize() may be called directly by a game instead of framework::run().
+    // Initialize ImGui here so the Properties window works in both cases.
+    if (ImGui::GetCurrentContext() == nullptr)
+        ImGui::CreateContext();
+    ImGui::GetIO().Fonts->AddFontFromFileTTF(
+        "C:\\Windows\\Fonts\\consola.ttf", 14.0f, nullptr, glyphRangesJapanese);
+    ImGui_ImplWin32_Init(hwnd);
+    ImGui_ImplDX11_Init(device.Get(), immediate_context.Get());
+    ImGui::StyleColorsDark();
+#endif
+
     if (on_initialized) {
         on_initialized(*this);
     }
@@ -233,38 +245,38 @@ void framework::LoadSpriteFromFile(int spriteIndex) {
 
 void framework::update(float elapsed_time) {
 
-//    // --- INPUT ---
-//    inputs.Update();
-//
-//    // If sprite exists, start from its current position (so it doesn't desync)
-//    if (sprites[0])
-//    {
-//        spriteX = sprites[0]->movex;
-//        spriteY = sprites[0]->movey;
-//    }
-//
-//    float speed = 300.0f * elapsed_time; // framerate-independent movement
-//
-//    if (inputs.IsKeyDown(VK_LEFT))  spriteX -= speed;
-//    if (inputs.IsKeyDown(VK_RIGHT)) spriteX += speed;
-//    if (inputs.IsKeyDown(VK_UP))    spriteY -= speed; // NOTE: screen Y usually goes downwards
-//    if (inputs.IsKeyDown(VK_DOWN))  spriteY += speed;
-//
-//    // apply back to sprite used by render()
-//    if (sprites[0])
-//    {
-//        sprites[0]->movex = spriteX;
-//        sprites[0]->movey = spriteY;
-//}
+    //    // --- INPUT ---
+    //    inputs.Update();
+    //
+    //    // If sprite exists, start from its current position (so it doesn't desync)
+    //    if (sprites[0])
+    //    {
+    //        spriteX = sprites[0]->movex;
+    //        spriteY = sprites[0]->movey;
+    //    }
+    //
+    //    float speed = 300.0f * elapsed_time; // framerate-independent movement
+    //
+    //    if (inputs.IsKeyDown(VK_LEFT))  spriteX -= speed;
+    //    if (inputs.IsKeyDown(VK_RIGHT)) spriteX += speed;
+    //    if (inputs.IsKeyDown(VK_UP))    spriteY -= speed; // NOTE: screen Y usually goes downwards
+    //    if (inputs.IsKeyDown(VK_DOWN))  spriteY += speed;
+    //
+    //    // apply back to sprite used by render()
+    //    if (sprites[0])
+    //    {
+    //        sprites[0]->movex = spriteX;
+    //        sprites[0]->movey = spriteY;
+    //}
 
-    // In framework::update() or in main loop before g_Engine->tick()
-  
+        // In framework::update() or in main loop before g_Engine->tick()
+
     if (GetAsyncKeyState('F') & 1) {  // 'D' for Debug toggle (press once = toggle)
         ToggleDebugDraw();
-        OutputDebugStringW(debugDrawEnabled ? L"Debug DRAW ON\n" : L"Debug DRAW OFF\n");
+        //OutputDebugStringW(debugDrawEnabled ? L"Debug DRAW ON\n" : L"Debug DRAW OFF\n");
     }
 
-    wireframe(); 
+    wireframe();
 #ifdef USE_IMGUI
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -275,62 +287,47 @@ void framework::update(float elapsed_time) {
 #pragma message("Using ImGui code")
     ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(300, 300), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Sprite", nullptr, ImGuiWindowFlags_None);
+    ImGui::Begin("Sprite Properties", nullptr, ImGuiWindowFlags_None);
 
-    if (sprites[0]) {
-        ImGui::Text("Transform##Sprite[0]");
-        ImGui::SliderFloat("x: ", &sprites[0]->movex, 0.0f, SCREEN_W - 100);
-        ImGui::SliderFloat("y: ", &sprites[0]->movey, 0.0f, SCREEN_H - 200);
-        ImGui::Text("Rotation##Sprite[0]");
-        ImGui::DragFloat("Angel##Sprite[0]", &sprites[0]->angel, 1.0f, 1000.0f);
-        ImGui::ColorEdit4("Color Picker##Sprite[0]", &sprites[0]->r);
+    for (int i = 0; i < 8; ++i)
+    {
+        ImGui::PushID(i);
+        ImGui::Separator();
+        ImGui::Text("Sprite slot %d%s", i, (i == 7) ? " (font/HUD)" : "");
 
-        if (ImGui::Button("Load Sprite 0")) {
-            LoadSpriteFromFile(0);
-        }
-        if (sprites[0] != nullptr) {
-            ImGui::Text("Sprite %d", 0);
-            if (ImGui::Button("Delete Sprite")) {
-                sprites[0]->angel = 0.0f;
-                delete sprites[0];  // Delete the sprite
-                sprites[0] = nullptr;  // Set pointer to nullptr to avoid dangling references
+        sprite* spr = sprites[i];
+        if (spr)
+        {
+            ImGui::DragFloat2("Position", &spr->movex, 1.0f, -2000.0f, 4000.0f);
+            ImGui::DragFloat2("Size", &spr->width, 1.0f, 1.0f, 4000.0f);
+            ImGui::DragFloat("Angle", &spr->angel, 0.01f, -6.28318f, 6.28318f);
+            ImGui::ColorEdit4("Tint", &spr->r);
+            ImGui::Checkbox("Visible", &spr->visible);
+
+            if (i == 7)
+            {
+                ImGui::Checkbox("Font atlas", &spr->fontAtlas);
+                ImGui::TextWrapped("Font atlases are linked through slot 7 but are not drawn as a full image. Game HUD text uses this sprite in on_render_overlay.");
+            }
+
+            if (ImGui::Button("Replace texture"))
+                LoadSpriteFromFile(i);
+
+            ImGui::SameLine();
+            if (ImGui::Button("Delete"))
+            {
+                delete sprites[i];
+                sprites[i] = nullptr;
+                spriteVisible[i] = false;
             }
         }
-        ImGui::Checkbox(("Show Sprite " + std::to_string(0)).c_str(), &spriteVisible[0]);
-        //ImGui::Checkbox("Hide")
-    }
-    ImGui::Separator();
-    if (sprites[1]) {
-        ImGui::Text("Transform##Sprite[1]");
-        ImGui::Text("Rotation##Sprite[1]");
-        ImGui::DragFloat("Angel##Sprite[1]", &sprites[1]->angel, 1.0f, 1000.0f);
-        ImGui::ColorEdit4("Color Picker##Sprite[1]", &sprites[1]->r);
-        if (ImGui::Button("Load Sprite 1")) {
-            LoadSpriteFromFile(1);
+        else
+        {
+            if (ImGui::Button("Load texture"))
+                LoadSpriteFromFile(i);
         }
-        if (sprites[1] != nullptr) {
-            ImGui::Text("Sprite %d", 1);
-            if (ImGui::Button("Delete Sprite 1")) {
-                delete sprites[1];  // Delete the sprite
-                sprites[1] = nullptr;  // Set pointer to nullptr to avoid dangling references
-            }
-        }
-        ImGui::Checkbox(("Show Sprite " + std::to_string(1)).c_str(), &spriteVisible[1]);
-    }
 
-    if (ImGui::Button("Delete all Sprite")) {
-        for (int i = 0; i < 8; ++i) {
-            if (sprites[i] != nullptr) {
-                ImGui::Text("Sprite %d", i);
-                delete sprites[i];  // Delete the sprite
-                sprites[i] = nullptr;  // Set pointer to nullptr to avoid dangling references
-            }
-        }
-    }
-    for (int i = 0; i < 8; ++i) {
-        if (ImGui::Button(("Create Sprite " + std::to_string(i)).c_str())) {
-            CreateNewSprite(i);
-        }
+        ImGui::PopID();
     }
 
     ImGui::Separator();
@@ -712,39 +709,43 @@ void framework::render(float elapsed_time)
     blending.SetTransparentDepth(immediate_context.Get());
     // Always use SOLID state for 2D sprites
     immediate_context->RSSetState(rasterizer_states[3].Get()); // solid, no cull
-    OutputDebugStringW(L"[Engine render] Starting frame\n");
+    //OutputDebugStringW(L"[Engine render] Starting frame\n");
     // ─── Draw ALL normal sprites (only once!) ───
     for (int i = 0; i < 8; ++i)
     {
-        if (i == 7) continue;  // ONLY skip font sprite slot → full sheet won't show
+        sprite* spr = sprites[i];
+        if (!spr || !spriteVisible[i] || !spr->visible)
+            continue;
 
-        if (sprites[i] && sprites[i]->visible)
-        {
-            sprites[i]->render(immediate_context.Get(),
-                sprites[i]->movex, sprites[i]->movey,
-                200, 200,
-                sprites[i]->r, sprites[i]->g, sprites[i]->b, sprites[i]->a,
-                sprites[i]->angel,
-                0, 0, 0, 0);
-        }
+        // Slot 7 is conventionally the font atlas. Keep it linked in Properties,
+        // but do not draw the entire atlas as a normal image.
+        if (i == 7 && spr->fontAtlas)
+            continue;
+
+        spr->render(immediate_context.Get(),
+            spr->movex, spr->movey,
+            spr->width, spr->height,
+            spr->r, spr->g, spr->b, spr->a,
+            spr->angel,
+            spr->sourceX, spr->sourceY, spr->sourceWidth, spr->sourceHeight);
     }
-    OutputDebugStringW(L"[Engine render] Before sprite loop (skipping 0+1)\n");
+    //OutputDebugStringW(L"[Engine render] Before sprite loop (skipping 0+1)\n");
     // ─── Debug overlay (after normal sprites) ───
     if (IsDebugDrawEnabled())
     {
         // Still use solid state for debug
         immediate_context->RSSetState(rasterizer_states[3].Get());
 
-        sprite* ball = sprites[0];  // your player/throw ball
-        sprite* hoop = sprites[1];
+        sprite* hoop = sprites[1];  // slot 1: hoop
+        sprite* ball = sprites[2];  // slot 2: player/throw ball
 
         if (ball && hoop && ball->visible && hoop->visible)
         {
             // Center points (adjust if your sprite pivot isn't center)
-            float bx = ball->movex + 100.0f;  // assuming 200×200 sprite, center = +half size
-            float by = ball->movey + 100.0f;
-            float hx = hoop->movex + 100.0f;
-            float hy = hoop->movey + 100.0f;
+            float bx = ball->movex + ball->width * 0.5f;
+            float by = ball->movey + ball->height * 0.5f;
+            float hx = hoop->movex + hoop->width * 0.5f;
+            float hy = hoop->movey + hoop->height * 0.45f;
 
             // Aiming line (yellow)
             DrawDebugLine(bx, by, hx, hy, 1.0f, 1.0f, 0.0f, 0.7f);
@@ -766,18 +767,29 @@ void framework::render(float elapsed_time)
             }
         }
     }
+    // Draw game HUD after the engine has cleared and rendered normal sprites,
+    // but before Present(). This fixes HUD/text being erased by the next clear.
+    if (on_render_overlay)
+        on_render_overlay(*this, immediate_context.Get());
+
+#ifdef USE_IMGUI
+    ImGui::Render();
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+#endif
+
     blending.SetNormalDepth(immediate_context.Get());
     swap_chain->Present(1, 0); // vsync on = smoother
 }
 
 
 void framework::ToggleVisibility(int spriteIndex) {
-    if (spriteIndex >= 0 && spriteIndex <= 8 && sprites[spriteIndex] != nullptr) {
+    if (spriteIndex >= 0 && spriteIndex < 8 && sprites[spriteIndex] != nullptr) {
         sprites[spriteIndex]->visible = !sprites[spriteIndex]->visible;
+        spriteVisible[spriteIndex] = sprites[spriteIndex]->visible;
 
     }
-    if (spriteIndex >= 0 && spriteIndex <= 8 && static_meshes[spriteIndex] != nullptr) {
-        static_meshes[spriteIndex]->visible != static_meshes[spriteIndex]->visible;
+    if (spriteIndex >= 0 && spriteIndex < 8 && static_meshes[spriteIndex] != nullptr) {
+        static_meshes[spriteIndex]->visible = !static_meshes[spriteIndex]->visible;
     }
 }
 
@@ -791,6 +803,15 @@ void framework::CreateNewSprite(int spriteIndex) {
 }
 
 bool framework::uninitialize() {
+#ifdef USE_IMGUI
+    if (ImGui::GetCurrentContext() != nullptr)
+    {
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+    }
+#endif
+
     for (int i = 0; i < 8; ++i) {
         delete sprites[i];
         sprites[i] = nullptr;
@@ -821,7 +842,7 @@ void framework::SetSprite(int index, sprite* s) {
             delete sprites[index];
         }
         sprites[index] = s;
-        spriteVisible[index] = true;
+        spriteVisible[index] = (s != nullptr);
     }
 }
 void framework::tick()
@@ -839,7 +860,7 @@ framework::~framework()
     // If run() didn’t call uninitialize(), we do it here.
     // uninitialize() deletes sprites[] and sprite_batches[].
     // NOTE: Those destructors may Release() D3D objects, so do this BEFORE releasing device/context.
-    
+
 
 #ifdef USE_IMGUI
     // If you initialized ImGui backends, uncomment these:
@@ -883,9 +904,8 @@ void framework::DrawDebugLine(float x1, float y1, float x2, float y2,
     // Option A: use a 1-pixel white sprite scaled horizontally
     // (assuming you have a white 1x1 texture or use any sprite and set color)
 
-    if (!sprites[7]) return; // use last slot as debug dummy if needed
-
-    sprite* debugLine = sprites[7]; // or create a dedicated thin sprite
+    if (!sprites[6]) return;
+    sprite* debugLine = sprites[6];
 
     float dx = x2 - x1;
     float dy = y2 - y1;
@@ -933,8 +953,18 @@ void framework::DrawDebugCircle(float cx, float cy, float radius,
 void framework::DrawDebugText(const char* text, float x, float y,
     float r, float g, float b, float a)
 {
-    if (sprites[7]) { // reuse a font sprite if you have one
+    if (sprites[7]) { // slot 7 is the linked font atlas
         sprites[7]->textout(immediate_context.Get(), text, x, y, 24, 24, r, g, b, a);
     }
     // Or skip text for now if textout not ready
+}
+
+
+sprite* framework::GetSprite(int index) const
+{
+    if (index >= 0 && index < 8)
+    {
+        return sprites[index];
+    }
+    return nullptr;
 }

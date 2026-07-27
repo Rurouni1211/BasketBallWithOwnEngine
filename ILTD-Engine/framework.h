@@ -47,8 +47,12 @@ public:
     CONST HWND hwnd;
 
     // --- ADD THIS SECTION ---
-    // Callback for when initialization is done
+    // Callback for when initialization is done.
     std::function<void(framework&)> on_initialized;
+
+    // Called by the engine after normal sprites are drawn and before Present().
+    // Use this for HUD text that is backed by an engine sprite/font property.
+    std::function<void(framework&, ID3D11DeviceContext*)> on_render_overlay;
 
     // Helper to set sprite from main.cpp
     // ------------------------
@@ -118,15 +122,6 @@ public:
             return 0;
         }
 
-#ifdef USE_IMGUI
-        IMGUI_CHECKVERSION();
-        ImGui::CreateContext();
-        ImGui::GetIO().Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 14.0f, nullptr, glyphRangesJapanese);
-        ImGui_ImplWin32_Init(hwnd);
-        ImGui_ImplDX11_Init(device.Get(), immediate_context.Get());
-        ImGui::StyleColorsDark();
-#endif
-
         while (WM_QUIT != msg.message)
         {
             if (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
@@ -142,12 +137,6 @@ public:
                 render(tictoc.time_interval());
             }
         }
-
-#ifdef USE_IMGUI
-        ImGui_ImplDX11_Shutdown();
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-#endif
 
         BOOL fullscreen{};
         swap_chain->GetFullscreenState(&fullscreen, 0);
@@ -216,10 +205,11 @@ public:
     bool uninitialize();
     high_resolution_timer tictoc;
     bool debugDrawEnabled = true;
+    sprite* GetSprite(int index) const;
 private:
-   
-   
-   
+
+
+
     void LoadSpriteFromFile(int spriteIndex);
     void CreateNewSprite(int spriteIndex);
     void ToggleVisibility(int spriteIndex);

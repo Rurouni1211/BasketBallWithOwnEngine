@@ -1,26 +1,23 @@
 ﻿#pragma once
 
-#include <windows.h>
-#include <cmath>
-#include <cstdio> // sprintf_s
-
 #include "framework.h"
 #include "sprite.h"
 #include "Input.h"
-
-// Your headers
 #include "StageManager.h"
 #include "Leaderboard.h"
 #include "HoopController.h"
-// BallSystem removed (not needed anymore)
 
-static inline float G_Clamp(float v, float a, float b)
-{
-    return (v < a) ? a : (v > b) ? b : v;
-}
+#include <cmath>
+#include <cstdio>
+#include <windows.h>
 
 struct Game
 {
+    static constexpr int SLOT_BACKGROUND = 0;
+    static constexpr int SLOT_HOOP = 1;
+    static constexpr int SLOT_BALL = 2;
+    static constexpr int SLOT_FONT = 7;
+
     float W = 1280.0f;
     float H = 720.0f;
 
@@ -28,53 +25,72 @@ struct Game
     Leaderboard lb;
     HoopController hoopCtrl;
 
-    sprite* playerBall = nullptr;   // the ball you aim & shoot
-    sprite* hoopSpr = nullptr;   // the basket
-    sprite* fontSprite = nullptr;   // font for text (only used via textout)
+    sprite* background = nullptr;
+    sprite* hoopSpr = nullptr;
+    sprite* playerBall = nullptr;
+    sprite* fontSprite = nullptr;
 
-    float playerX = 0.0f;
-    float playerY = 0.0f;
+    float startBallX = 175.0f;
+    float startBallY = 565.0f;
     float ballVx = 0.0f;
     float ballVy = 0.0f;
+    float previousBallCenterY = 0.0f;
 
+    float gravity = 980.0f;
+    float aimDegrees = 40.0f;
     float throwPower = 0.0f;
-    bool isCharging = false;
+    float chargeSpeed = 0.85f;
 
-    float ballDrawSize = 280.0f;
-    float hoopDrawSize = 240.0f;
+    bool isCharging = false;
+    bool ballFlying = false;
+    bool scoredThisThrow = false;
 
     bool showScorePopup = false;
     float popupTimer = 0.0f;
 
-
     int score = 0;
-
     const char* lbPath = "leaderboard.txt";
 
-    inline void Init(framework& eng, sprite* playerBallSprite, sprite* hoopSprite, sprite* fontSpritePtr, const wchar_t* ballTex)
+    inline void Init(framework& eng)
     {
-        playerBall = playerBallSprite;
-        hoopSpr = hoopSprite;
-        fontSprite = fontSpritePtr;
+        // Every graphic is retrieved from an ILTD-Engine property slot.
+        background = eng.GetSprite(SLOT_BACKGROUND);
+        hoopSpr = eng.GetSprite(SLOT_HOOP);
+        playerBall = eng.GetSprite(SLOT_BALL);
+        fontSprite = eng.GetSprite(SLOT_FONT);
 
-        if (playerBall)
+        if (background)
         {
-            playerX = W / 2.0f - ballDrawSize / 2.0f;
-            playerY = H - 140.0f;
-            playerBall->movex = playerX;
-            playerBall->movey = playerY;
-            playerBall->visible = true;
+            background->movex = 0.0f;
+            background->movey = 0.0f;
+            background->width = W;
+            background->height = H;
+            background->visible = true;
         }
 
         if (hoopSpr)
         {
-            hoopSpr->movex = W / 2.0f - hoopDrawSize / 2.0f;
-            hoopSpr->movey = 100.0f;
+            hoopSpr->movex = 930.0f;
+            hoopSpr->movey = 110.0f;
+            hoopSpr->width = 185.0f;
+            hoopSpr->height = 185.0f;
             hoopSpr->visible = true;
         }
 
-        hoopCtrl.SetHoop(hoopSpr);
+        if (playerBall)
+        {
+            playerBall->width = 96.0f;
+            playerBall->height = 96.0f;
+            playerBall->visible = true;
+        }
 
+        if (fontSprite)
+        {
+            fontSprite->fontAtlas = true;
+            fontSprite->visible = true;
+        }
+
+        hoopCtrl.SetHoop(hoopSpr);
         lb.Load(lbPath);
         Reset();
     }
@@ -82,248 +98,200 @@ struct Game
     inline void Reset()
     {
         score = 0;
-        isCharging = false;
+        stage.stage = 1;
         throwPower = 0.0f;
+        isCharging = false;
+        ballFlying = false;
+        scoredThisThrow = false;
+        showScorePopup = false;
+        popupTimer = 0.0f;
+        aimDegrees = 40.0f;
+
+        hoopCtrl.Reset();
+        ResetBallPosition();
+    }
+
+    inline void ResetBallPosition()
+    {
         ballVx = 0.0f;
         ballVy = 0.0f;
-
-        stage.stage = 1;
-        hoopCtrl.Reset();
+        ballFlying = false;
+        scoredThisThrow = false;
+        throwPower = 0.0f;
+        isCharging = false;
 
         if (playerBall)
         {
-            playerX = W / 2.0f - ballDrawSize / 2.0f;
-            playerY = H - 140.0f;
-            playerBall->movex = playerX;
-            playerBall->movey = playerY;
+            playerBall->movex = startBallX;
+            playerBall->movey = startBallY;
+            playerBall->angel = 0.0f;
+            playerBall->r = 1.0f;
+            playerBall->g = 1.0f;
+            playerBall->b = 1.0f;
+            playerBall->a = 1.0f;
             playerBall->visible = true;
+            previousBallCenterY = playerBall->movey + playerBall->height * 0.5f;
+        }
+    }
+
+    inline void LaunchBall()
+    {
+        if (!playerBall || ballFlying) return;
+
+        const float radians = aimDegrees * 3.1415926535f / 180.0f;
+        const float speed = 900.0f + throwPower * 550.0f;
+
+        ballVx = std::cos(radians) * speed;
+        ballVy = -std::sin(radians) * speed;
+        previousBallCenterY = playerBall->movey + playerBall->height * 0.5f;
+
+        ballFlying = true;
+        scoredThisThrow = false;
+        isCharging = false;
+    }
+
+    inline void RegisterScore()
+    {
+        ++score;
+        stage.UpdateFromScore(score);
+
+        showScorePopup = true;
+        popupTimer = 0.85f;
+        scoredThisThrow = true;
+
+        lb.Submit(stage.stage, score);
+        lb.Save(lbPath);
+
+        if (playerBall)
+        {
+            playerBall->r = 0.65f;
+            playerBall->g = 1.0f;
+            playerBall->b = 0.65f;
         }
     }
 
     inline void Update(float dt, Input& input, framework& eng)
     {
-        if (input.Pressed('R')) Reset();
+        // Refresh links in case a sprite was replaced from the engine Properties UI.
+        background = eng.GetSprite(SLOT_BACKGROUND);
+        hoopSpr = eng.GetSprite(SLOT_HOOP);
+        playerBall = eng.GetSprite(SLOT_BALL);
+        fontSprite = eng.GetSprite(SLOT_FONT);
+        if (fontSprite) fontSprite->fontAtlas = true;
+        hoopCtrl.hoop = hoopSpr;
+
+        if (GetAsyncKeyState('R') & 1)
+            Reset();
+
+        if (!ballFlying)
+        {
+            if (input.Down(Input::PAD_LEFT))
+                aimDegrees += 55.0f * dt;
+            if (input.Down(Input::PAD_RIGHT))
+                aimDegrees -= 55.0f * dt;
+
+            if (aimDegrees < 28.0f) aimDegrees = 28.0f;
+            if (aimDegrees > 78.0f) aimDegrees = 78.0f;
+
+            if (input.Pressed(Input::PAD_TRG1))
+            {
+                isCharging = true;
+                throwPower = 0.0f;
+            }
+
+            if (isCharging && input.Down(Input::PAD_TRG1))
+            {
+                throwPower += chargeSpeed * dt;
+                if (throwPower > 1.0f) throwPower = 1.0f;
+            }
+
+            if (isCharging && input.Released(Input::PAD_TRG1))
+                LaunchBall();
+        }
+        else if (playerBall)
+        {
+            const float previousY = previousBallCenterY;
+
+            ballVy += gravity * dt;
+            playerBall->movex += ballVx * dt;
+            playerBall->movey += ballVy * dt;
+            playerBall->angel += 4.0f * dt;
+
+            const float ballCenterX = playerBall->movex + playerBall->width * 0.5f;
+            const float ballCenterY = playerBall->movey + playerBall->height * 0.5f;
+            previousBallCenterY = ballCenterY;
+
+            if (hoopSpr && !scoredThisThrow && ballVy > 0.0f)
+            {
+                const float rimX = hoopSpr->movex + hoopSpr->width * 0.5f;
+                const float rimY = hoopSpr->movey + hoopSpr->height * 0.46f;
+                const float halfOpening = hoopSpr->width * 0.27f;
+
+                const bool crossedRim = previousY <= rimY && ballCenterY > rimY;
+                const bool insideOpening = std::fabs(ballCenterX - rimX) <= halfOpening;
+
+                if (crossedRim && insideOpening)
+                    RegisterScore();
+            }
+
+            const bool outLeft = playerBall->movex + playerBall->width < -100.0f;
+            const bool outRight = playerBall->movex > W + 100.0f;
+            const bool outBottom = playerBall->movey > H + 120.0f;
+            const bool outTop = playerBall->movey + playerBall->height < -250.0f;
+
+            if (outLeft || outRight || outBottom || outTop)
+                ResetBallPosition();
+        }
 
         stage.UpdateFromScore(score);
+        hoopCtrl.Update(dt, stage.stage);
 
-        // Aiming (only when ball is at rest)
-        if (playerBall && ballVx == 0.0f && ballVy == 0.0f)
+        if (showScorePopup)
         {
-            if (input.Down(Input::PAD_LEFT))  playerX -= 300.0f * dt;
-            if (input.Down(Input::PAD_RIGHT)) playerX += 300.0f * dt;
-
-            playerX = G_Clamp(playerX, W / 2.0f - 220.0f, W / 2.0f + 220.0f);
-
-            playerBall->movex = playerX;
-            playerBall->movey = playerY;
-        }
-
-        // Charging & shooting
-        bool chargingInput = input.Down(Input::PAD_TRG1);
-
-        if (chargingInput)
-        {
-            isCharging = true;
-            throwPower += dt * 1.5f;
-            throwPower = G_Clamp(throwPower, 0.0f, 1.2f);
-        }
-        else if (isCharging)
-        {
-            isCharging = false;
-
-            float power = G_Clamp(throwPower, 0.2f, 1.0f);
-
-            float centerX = W / 2.0f;
-            float aimOffset = (playerX + ballDrawSize / 2.0f - centerX) / 220.0f;
-
-            ballVx = 500.0f * aimOffset * power;
-            ballVy = -(900.0f + 1400.0f * power);
-
-            throwPower = 0.0f;
-        }
-
-        // Ball flight
-        if (ballVx != 0.0f || ballVy != 0.0f)
-        {
-            playerX += ballVx * dt;
-            playerY += ballVy * dt;
-            ballVy += 600.0f * dt;  // gravity
-
-            if (playerBall)
-            {
-                playerBall->movex = playerX;
-                playerBall->movey = playerY;
-            }
-
-            // Scoring
-            if (hoopSpr)
-            {
-                float hoopCX = hoopSpr->movex + hoopDrawSize / 2.0f;
-                float hoopCY = hoopSpr->movey + hoopDrawSize / 2.0f;
-                float ballCX = playerX + ballDrawSize / 2.0f;
-                float ballCY = playerY + ballDrawSize / 2.0f;
-
-                float dx = ballCX - hoopCX;
-                float dy = ballCY - hoopCY;
-                float dist = std::sqrt(dx * dx + dy * dy);
-
-                float triggerR = 90.0f;
-
-                if (dist < triggerR && ballVy > 0.0f)
-                {
-                    score += 2;
-
-                    showScorePopup = true;
-                    popupTimer = 1.2f;   // show 1.2 seconds
-
-                    ResetBallPosition();
-                }
-
-            }
-
-            if (showScorePopup)
-            {
-                popupTimer -= dt;
-                if (popupTimer <= 0.0f)
-                {
-                    showScorePopup = false;
-                }
-            }
-
-
-            // Off-screen reset
-            if (playerY > H + 200.0f || playerX < -200.0f || playerX > W + 200.0f)
-            {
-                ResetBallPosition();
-            }
-        }
-
-        // Charging pulse
-        if (playerBall)
-        {
-            if (isCharging)
-            {
-                float pulse = 1.0f + 0.15f * sinf(GetTickCount() * 0.02f);
-                playerBall->r = pulse;
-                playerBall->g = pulse;
-                playerBall->b = 1.0f;
-            }
-            else
-            {
-                playerBall->r = playerBall->g = playerBall->b = 1.0f;
-            }
-        }
-
-        lb.Submit(stage.stage, score);
-        lb.Save(lbPath);
-    }
-
-    inline void ResetBallPosition()
-    {
-        playerX = W / 2.0f - ballDrawSize / 2.0f;
-        playerY = H - 140.0f;
-        ballVx = 0.0f;
-        ballVy = 0.0f;
-
-        if (playerBall)
-        {
-            playerBall->movex = playerX;
-            playerBall->movey = playerY;
+            popupTimer -= dt;
+            if (popupTimer <= 0.0f)
+                showScorePopup = false;
         }
     }
 
-    inline void RenderCustom(framework& eng, ID3D11DeviceContext* ctx)
+    inline void RenderHUD(framework& eng, ID3D11DeviceContext* ctx)
     {
         if (!ctx) return;
 
-        // Draw player ball
-        if (playerBall && playerBall->visible)
+        // Always use the font linked in engine property slot 7.
+        fontSprite = eng.GetSprite(SLOT_FONT);
+        if (!fontSprite || !fontSprite->visible) return;
+
+        char text[96]{};
+
+        sprintf_s(text, "SCORE %d", score);
+        fontSprite->textout(ctx, text, 900.0f, 24.0f, 30.0f, 38.0f,
+            1.0f, 0.88f, 0.15f, 1.0f);
+
+        sprintf_s(text, "BEST %d", lb.bestScore);
+        fontSprite->textout(ctx, text, 900.0f, 66.0f, 22.0f, 30.0f,
+            1.0f, 1.0f, 1.0f, 1.0f);
+
+        sprintf_s(text, "STAGE %d  BEST STAGE %d", stage.stage, lb.bestStage);
+        fontSprite->textout(ctx, text, 32.0f, 24.0f, 20.0f, 28.0f,
+            0.75f, 0.9f, 1.0f, 1.0f);
+
+        sprintf_s(text, "A D AIM  SPACE THROW  R RESET");
+        fontSprite->textout(ctx, text, 32.0f, 670.0f, 15.0f, 22.0f,
+            1.0f, 1.0f, 1.0f, 0.9f);
+
+        if (!ballFlying)
         {
-            playerBall->render(ctx,
-                playerBall->movex, playerBall->movey,
-                ballDrawSize, ballDrawSize,
-                playerBall->r, playerBall->g, playerBall->b, playerBall->a,
-                playerBall->angel,
-                0, 0, 0, 0);
+            sprintf_s(text, "ANGLE %d  POWER %d%%",
+                static_cast<int>(aimDegrees), static_cast<int>(throwPower * 100.0f));
+            fontSprite->textout(ctx, text, 32.0f, 620.0f, 18.0f, 26.0f,
+                0.9f, 0.95f, 1.0f, 1.0f);
         }
 
-        // Draw hoop
-        if (hoopSpr && hoopSpr->visible)
+        if (showScorePopup)
         {
-            hoopSpr->render(ctx,
-                hoopSpr->movex, hoopSpr->movey,
-                hoopDrawSize, hoopDrawSize,
-                hoopSpr->r, hoopSpr->g, hoopSpr->b, hoopSpr->a,
-                hoopSpr->angel,
-                0, 0, 0, 0);
-        }
-
-        // Always draw score in top-right corner
-        if (fontSprite)
-        {
-            char scoreText[64];
-            sprintf_s(scoreText, "SCORE : %d", score);
-
-            float textX = W - 350.0f;   // from right edge (adjust if text overflows)
-            float textY = 20.0f;        // from top
-
-            fontSprite->textout(ctx,
-                scoreText,
-                textX, textY,
-                48.0f, 48.0f,      // char size
-                1.0f, 0.9f, 0.0f, 1.0f);  // yellow-orange
-        }
-
-        if (fontSprite && showScorePopup)
-        {
-            float centerX = W / 2.0f - 160.0f;
-            float centerY = 220.0f;
-
-            fontSprite->textout(ctx,
-                "SCORE +2!",
-                centerX, centerY,
-                64.0f, 64.0f,
-                1.0f, 1.0f, 0.0f, 1.0f);
-        }
-
-        // Debug overlay (only when enabled)
-        if (eng.IsDebugDrawEnabled())
-        {
-            if (playerBall && hoopSpr && playerBall->visible && hoopSpr->visible)
-            {
-                float ballCX = playerBall->movex + ballDrawSize / 2.0f;
-                float ballCY = playerBall->movey + ballDrawSize / 2.0f;
-                float hoopCX = hoopSpr->movex + hoopDrawSize / 2.0f;
-                float hoopCY = hoopSpr->movey + hoopDrawSize / 2.0f;
-
-                eng.DrawDebugCircle(ballCX, ballCY,
-                    ballDrawSize / 2.0f + 10.0f,
-                    0.0f, 1.0f, 0.0f, 0.7f);
-
-                float triggerR = 90.0f;
-                eng.DrawDebugCircle(hoopCX, hoopCY, triggerR,
-                    1.0f, 0.3f, 0.3f, 0.5f);
-
-                eng.DrawDebugLine(ballCX, ballCY, hoopCX, hoopCY,
-                    1.0f, 1.0f, 0.0f, 0.6f);
-
-                float dx = ballCX - hoopCX;
-                float dy = ballCY - hoopCY;
-                float dist = std::sqrt(dx * dx + dy * dy);
-
-                if (dist < triggerR + 30.0f)
-                {
-                    // Use fontSprite for trigger text (no purple sheet)
-                    if (fontSprite)
-                    {
-                        fontSprite->textout(ctx,
-                            "TRIGGER ACTIVE - SCORE +1",
-                            hoopCX - 140.0f, hoopCY - 160.0f,
-                            48.0f, 48.0f,
-                            1.0f, 1.0f, 0.0f, 1.0f);
-                    }
-                }
-            }
+            fontSprite->textout(ctx, "SCORE +1!", 485.0f, 210.0f, 36.0f, 48.0f,
+                1.0f, 1.0f, 0.15f, 1.0f);
         }
     }
 };

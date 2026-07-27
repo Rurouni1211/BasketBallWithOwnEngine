@@ -1,320 +1,488 @@
-// sprite.cpp  (FULL, not cut)
-// Fixes:
-// 1) Loads sprite_vs.cso / sprite_ps.cso using EXE directory (no CWD issues)
-// 2) Fixes reversed filesystem::exists logic (keeps robust fopen checks)
-// 3) Fixes render order: Map/Unmap + bind SRV BEFORE Draw()
-// 4) Uses _wfopen_s to avoid narrow/wide path issues
-// 5) Adds clear debug output showing EXACT shader paths used
-
 #include "sprite.h"
 #include "misc.h"
 
-#include <sstream>
 #include <WICTextureLoader.h>
-#include <iostream>
-#include <filesystem>
-#include <memory>
-#include <cmath>
-
+#include <d3dcompiler.h>
 #include <windows.h>
 
-// --------------------------------------------
-// Helpers: EXE directory + path join
-// --------------------------------------------
-static std::wstring GetExeDir()
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "d3dcompiler.lib")
+
+namespace
 {
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::filesystem::path GetExeDirectory()
+    {
+        wchar_t path[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH)
+            return std::filesystem::current_path();
 
-    wchar_t* lastSlash = wcsrchr(path, L'\\');
-    if (lastSlash) *lastSlash = 0;
+        return std::filesystem::path(path).parent_path();
+    }
 
-    return std::wstring(path);
-}
+    void DebugLine(const std::wstring& text)
+    {
+        OutputDebugStringW((text + L"\n").c_str());
+    }
 
-static std::wstring JoinPath(const std::wstring& a, const std::wstring& b)
-{
-    if (a.empty()) return b;
-    if (!a.empty() && (a.back() == L'\\' || a.back() == L'/')) return a + b;
-    return a + L"\\" + b;
-}
+    HRESULT CompileEmbeddedShader(
+        const char* source,
+        const char* entryPoint,
+        const char* target,
+        ID3DBlob** byteCode)
+    {
+        if (!source || !entryPoint || !target || !byteCode)
+            return E_INVALIDARG;
 
-static void DebugOutW(const std::wstring& s)
-{
-    OutputDebugStringW(s.c_str());
+        UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+#ifdef _DEBUG
+        flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+        flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#endif
+
+        Microsoft::WRL::ComPtr<ID3DBlob> errors;
+        const HRESULT hr = D3DCompile(
+            source,
+            std::strlen(source),
+            nullptr,
+            nullptr,
+            nullptr,
+            entryPoint,
+            target,
+            flags,
+            0,
+            byteCode,
+            errors.GetAddressOf());
+
+        if (FAILED(hr) && errors)
+        {
+            OutputDebugStringA("[sprite] Shader compile error:\n");
+            OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
+            OutputDebugStringA("\n");
+        }
+
+        return hr;
+    }
+
+    std::vector<std::filesystem::path> BuildTextureCandidates(const wchar_t* filename)
+    {
+        std::vector<std::filesystem::path> candidates;
+        if (!filename || !*filename)
+            return candidates;
+
+        const std::filesystem::path requested(filename);
+        const std::filesystem::path exeDir = GetExeDirectory();
+        const std::filesystem::path cwd = std::filesystem::current_path();
+
+        candidates.push_back(requested);
+        candidates.push_back(cwd / requested);
+        candidates.push_back(exeDir / requested);
+        candidates.push_back(exeDir.parent_path() / requested);
+        candidates.push_back(exeDir.parent_path().parent_path() / requested);
+        candidates.push_back(exeDir.parent_path().parent_path().parent_path() / requested);
+
+        return candidates;
+    }
+
+    HRESULT LoadTextureFromCandidates(
+        ID3D11Device* device,
+        const wchar_t* filename,
+        ID3D11Resource** resource,
+        ID3D11ShaderResourceView** srv)
+    {
+        if (!device || !resource || !srv)
+            return E_INVALIDARG;
+
+        *resource = nullptr;
+        *srv = nullptr;
+
+        HRESULT lastError = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        for (const auto& candidate : BuildTextureCandidates(filename))
+        {
+            std::error_code ec;
+            const auto absolute = std::filesystem::absolute(candidate, ec).lexically_normal();
+            if (ec || !std::filesystem::exists(absolute, ec) || ec)
+                continue;
+
+            DebugLine(L"[sprite] Trying texture: " + absolute.wstring());
+            lastError = DirectX::CreateWICTextureFromFile(
+                device,
+                absolute.c_str(),
+                resource,
+                srv);
+
+            if (SUCCEEDED(lastError))
+            {
+                DebugLine(L"[sprite] Loaded texture: " + absolute.wstring());
+                return S_OK;
+            }
+        }
+
+        std::wstringstream message;
+        message << L"[sprite] Could not load texture: "
+            << (filename ? filename : L"<null>")
+            << L" (HRESULT 0x" << std::hex << static_cast<unsigned long>(lastError) << L")";
+        DebugLine(message.str());
+        return lastError;
+    }
+
+    HRESULT CreateMissingTexture(
+        ID3D11Device* device,
+        ID3D11Resource** resource,
+        ID3D11ShaderResourceView** srv)
+    {
+        // Bright magenta/black checkerboard: if this appears, rendering works but the file path is wrong.
+        const std::uint32_t pixels[4] = {
+            0xFFFF00FFu, 0xFF101010u,
+            0xFF101010u, 0xFFFF00FFu
+        };
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = 2;
+        desc.Height = 2;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA initialData{};
+        initialData.pSysMem = pixels;
+        initialData.SysMemPitch = sizeof(std::uint32_t) * 2;
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        HRESULT hr = device->CreateTexture2D(&desc, &initialData, texture.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+
+        hr = device->CreateShaderResourceView(texture.Get(), nullptr, srv);
+        if (FAILED(hr))
+            return hr;
+
+        *resource = texture.Detach();
+        return S_OK;
+    }
 }
 
 sprite::sprite(ID3D11Device* device, const wchar_t* filename)
+    : angel(0.0f)
 {
-    HRESULT hr{ S_OK };
+    texture2d_desc = {};
 
-    // Basic quad, triangle strip
-    vertex vertices[] = {
-        {{-1.0f, +1.0f, 0.0f}, {1, 1, 1, 1}, {0, 0}},
-        {{+1.0f, +1.0f, 0.0f}, {1, 0, 0, 1}, {1, 0}},
-        {{-1.0f, -1.0f, 0.0f}, {0, 1, 0, 1}, {0, 1}},
-        {{+1.0f, -1.0f, 0.0f}, {0, 0, 1, 1}, {1, 1}},
-    };
-
-    // Vertex buffer
-    D3D11_BUFFER_DESC buffer_desc{};
-    buffer_desc.ByteWidth = sizeof(vertices);
-    buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
-    buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    buffer_desc.MiscFlags = 0;
-    buffer_desc.StructureByteStride = 0;
-
-    D3D11_SUBRESOURCE_DATA subresource_data{};
-    subresource_data.pSysMem = vertices;
-    subresource_data.SysMemPitch = 0;
-    subresource_data.SysMemSlicePitch = 0;
-
-    hr = device->CreateBuffer(&buffer_desc, &subresource_data, vertex_buffer.GetAddressOf());
-    _ASSERT_EXPR(SUCCEEDED(hr), hr_trace(hr));
-
-    // Debug: current working directory (FYI only)
-    std::wstring workingDirectory = std::filesystem::current_path().wstring();
-    DebugOutW(L"Current working directory: " + workingDirectory + L"\n");
-
-    // --------------------------------------------
-    // Load compiled shader objects (.cso)
-    // Use EXE directory so it always works.
-    // --------------------------------------------
-    std::wstring exeDir = GetExeDir();
-    std::wstring vsPathW = JoinPath(exeDir, L"sprite_vs.cso");
-    std::wstring psPathW = JoinPath(exeDir, L"sprite_ps.cso");
-
-    DebugOutW(L"EXE dir: " + exeDir + L"\n");
-    DebugOutW(L"Vertex shader CSO path: " + vsPathW + L"\n");
-    DebugOutW(L"Pixel shader CSO path: " + psPathW + L"\n");
-
-    // ---- Vertex Shader ----
-    FILE* fp = nullptr;
-    _wfopen_s(&fp, vsPathW.c_str(), L"rb");
-    if (!fp)
+    if (!device)
     {
-        MessageBoxW(nullptr, (L"Vertex Shader CSO file not found:\n" + vsPathW).c_str(), L"Error", MB_OK);
-        DebugOutW(L"Error: Vertex Shader CSO file not found:\n" + vsPathW + L"\n");
-        exit(EXIT_FAILURE);
+        OutputDebugStringW(L"[sprite] Constructor received a null D3D device.\n");
+        return;
     }
 
-    fseek(fp, 0, SEEK_END);
-    long cso_sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
+    static constexpr char VertexShaderSource[] = R"(
+struct VSInput
+{
+    float3 position : POSITION;
+    float4 color    : COLOR;
+    float2 texcoord : TEXCOORD;
+};
 
-    std::unique_ptr<unsigned char[]> cso_data = std::make_unique<unsigned char[]>(static_cast<size_t>(cso_sz));
-    fread(cso_data.get(), static_cast<size_t>(cso_sz), 1, fp);
-    fclose(fp);
+struct VSOutput
+{
+    float4 position : SV_POSITION;
+    float4 color    : COLOR;
+    float2 texcoord : TEXCOORD;
+};
 
-    hr = device->CreateVertexShader(cso_data.get(), static_cast<SIZE_T>(cso_sz), nullptr, vertex_shader.GetAddressOf());
-    _ASSERT_EXPR(SUCCEEDED(hr), hr_trace(hr));
+VSOutput main(VSInput input)
+{
+    VSOutput output;
+    output.position = float4(input.position, 1.0f);
+    output.color = input.color;
+    output.texcoord = input.texcoord;
+    return output;
+}
+)";
 
-    // Input layout
-    D3D11_INPUT_ELEMENT_DESC input_element_desc[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,
-         D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    static constexpr char PixelShaderSource[] = R"(
+Texture2D spriteTexture : register(t0);
+SamplerState spriteSampler : register(s0);
 
-        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
-         D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0},
+struct PSInput
+{
+    float4 position : SV_POSITION;
+    float4 color    : COLOR;
+    float2 texcoord : TEXCOORD;
+};
 
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0,
-         D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0},
+float4 main(PSInput input) : SV_TARGET
+{
+    return spriteTexture.Sample(spriteSampler, input.texcoord) * input.color;
+}
+)";
+
+    Microsoft::WRL::ComPtr<ID3DBlob> vertexByteCode;
+    HRESULT hr = CompileEmbeddedShader(
+        VertexShaderSource,
+        "main",
+        "vs_5_0",
+        vertexByteCode.GetAddressOf());
+    if (FAILED(hr))
+    {
+        MessageBoxW(nullptr, L"The embedded sprite vertex shader failed to compile.", L"Sprite error", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    hr = device->CreateVertexShader(
+        vertexByteCode->GetBufferPointer(),
+        vertexByteCode->GetBufferSize(),
+        nullptr,
+        vertex_shader.GetAddressOf());
+    if (FAILED(hr))
+        return;
+
+    const D3D11_INPUT_ELEMENT_DESC inputElements[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 }
     };
 
     hr = device->CreateInputLayout(
-        input_element_desc,
-        _countof(input_element_desc),
-        cso_data.get(),
-        static_cast<SIZE_T>(cso_sz),
-        input_layout.GetAddressOf()
-    );
-    _ASSERT_EXPR(SUCCEEDED(hr), hr_trace(hr));
+        inputElements,
+        static_cast<UINT>(std::size(inputElements)),
+        vertexByteCode->GetBufferPointer(),
+        vertexByteCode->GetBufferSize(),
+        input_layout.GetAddressOf());
+    if (FAILED(hr))
+        return;
 
-    // ---- Pixel Shader ----
-    FILE* fp1 = nullptr;
-    _wfopen_s(&fp1, psPathW.c_str(), L"rb");
-    if (!fp1)
+    Microsoft::WRL::ComPtr<ID3DBlob> pixelByteCode;
+    hr = CompileEmbeddedShader(
+        PixelShaderSource,
+        "main",
+        "ps_5_0",
+        pixelByteCode.GetAddressOf());
+    if (FAILED(hr))
     {
-        MessageBoxW(nullptr, (L"Pixel Shader CSO file not found:\n" + psPathW).c_str(), L"Error", MB_OK);
-        DebugOutW(L"Error: Pixel Shader CSO file not found:\n" + psPathW + L"\n");
-        exit(EXIT_FAILURE);
+        MessageBoxW(nullptr, L"The embedded sprite pixel shader failed to compile.", L"Sprite error", MB_OK | MB_ICONERROR);
+        return;
     }
 
-    fseek(fp1, 0, SEEK_END);
-    long cso_sz1 = ftell(fp1);
-    fseek(fp1, 0, SEEK_SET);
+    hr = device->CreatePixelShader(
+        pixelByteCode->GetBufferPointer(),
+        pixelByteCode->GetBufferSize(),
+        nullptr,
+        pixel_shader.GetAddressOf());
+    if (FAILED(hr))
+        return;
 
-    std::unique_ptr<unsigned char[]> cso_data1 = std::make_unique<unsigned char[]>(static_cast<size_t>(cso_sz1));
-    fread(cso_data1.get(), static_cast<size_t>(cso_sz1), 1, fp1);
-    fclose(fp1);
+    const vertex initialVertices[4] = {
+        { { -1.0f,  1.0f, 0.0f }, { 1, 1, 1, 1 }, { 0, 0 } },
+        { {  1.0f,  1.0f, 0.0f }, { 1, 1, 1, 1 }, { 1, 0 } },
+        { { -1.0f, -1.0f, 0.0f }, { 1, 1, 1, 1 }, { 0, 1 } },
+        { {  1.0f, -1.0f, 0.0f }, { 1, 1, 1, 1 }, { 1, 1 } }
+    };
 
-    hr = device->CreatePixelShader(cso_data1.get(), static_cast<SIZE_T>(cso_sz1), nullptr, pixel_shader.GetAddressOf());
-    _ASSERT_EXPR(SUCCEEDED(hr), hr_trace(hr));
+    D3D11_BUFFER_DESC bufferDesc{};
+    bufferDesc.ByteWidth = sizeof(initialVertices);
+    bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+    bufferDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
-    // --------------------------------------------
-    // Load texture using WIC
-    // --------------------------------------------
-    Microsoft::WRL::ComPtr<ID3D11Resource> resource{};
-    hr = DirectX::CreateWICTextureFromFile(device, filename, &resource, shader_resoource_view.GetAddressOf());
-    _ASSERT_EXPR(SUCCEEDED(hr), hr_trace(hr));
+    D3D11_SUBRESOURCE_DATA initialData{};
+    initialData.pSysMem = initialVertices;
 
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture2d{};
-    hr = resource->QueryInterface<ID3D11Texture2D>(&texture2d);
-    _ASSERT_EXPR(SUCCEEDED(hr), hr_trace(hr));
-    texture2d->GetDesc(&texture2d_desc);
+    hr = device->CreateBuffer(&bufferDesc, &initialData, vertex_buffer.GetAddressOf());
+    if (FAILED(hr))
+        return;
+
+    Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+    hr = LoadTextureFromCandidates(
+        device,
+        filename,
+        resource.GetAddressOf(),
+        shader_resoource_view.GetAddressOf());
+
+    if (FAILED(hr))
+    {
+        shader_resoource_view.Reset();
+        resource.Reset();
+        hr = CreateMissingTexture(
+            device,
+            resource.GetAddressOf(),
+            shader_resoource_view.GetAddressOf());
+    }
+
+    if (SUCCEEDED(hr) && resource)
+    {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture2D;
+        if (SUCCEEDED(resource.As(&texture2D)) && texture2D)
+            texture2D->GetDesc(&texture2d_desc);
+    }
 }
 
 void sprite::render(
     ID3D11DeviceContext* immediate_context,
     float dx, float dy, float dw, float dh,
-    float r, float g, float b, float a,
+    float red, float green, float blue, float alpha,
     float angle,
-    float sx, float sy, float sw, float sh
-)
+    float sx, float sy, float sw, float sh)
 {
-    // Get viewport for screen size
+    if (!immediate_context ||
+        !vertex_buffer ||
+        !input_layout ||
+        !vertex_shader ||
+        !pixel_shader ||
+        !shader_resoource_view ||
+        dw <= 0.0f || dh <= 0.0f)
+    {
+        return;
+    }
+
     D3D11_VIEWPORT viewport{};
-    UINT num_viewports{ 1 };
-    immediate_context->RSGetViewports(&num_viewports, &viewport);
+    UINT viewportCount = 1;
+    immediate_context->RSGetViewports(&viewportCount, &viewport);
+    if (viewportCount == 0 || viewport.Width <= 0.0f || viewport.Height <= 0.0f)
+        return;
 
-    // Screen-space corners
-    float x0{ dx };
-    float y0{ dy };
+    float x0 = dx;
+    float y0 = dy;
+    float x1 = dx + dw;
+    float y1 = dy;
+    float x2 = dx;
+    float y2 = dy + dh;
+    float x3 = dx + dw;
+    float y3 = dy + dh;
 
-    float x1{ dx + dw };
-    float y1{ dy };
+    const float centerX = dx + dw * 0.5f;
+    const float centerY = dy + dh * 0.5f;
+    const float cosine = std::cos(angle);
+    const float sine = std::sin(angle);
 
-    float x2{ dx };
-    float y2{ dy + dh };
-
-    float x3{ dx + dw };
-    float y3{ dy + dh };
-
-    // Rotate around center
-    auto rotate = [](float& x, float& y, float cx, float cy, float angleRadians)
+    const auto rotatePoint = [centerX, centerY, cosine, sine](float& x, float& y)
         {
-            x -= cx;
-            y -= cy;
-
-            float cosv = std::cos(angleRadians);
-            float sinv = std::sin(angleRadians);
-
-            float tx = x;
-            float ty = y;
-
-            x = cosv * tx + -sinv * ty;
-            y = sinv * tx + cosv * ty;
-
-            x += cx;
-            y += cy;
+            const float localX = x - centerX;
+            const float localY = y - centerY;
+            x = centerX + cosine * localX - sine * localY;
+            y = centerY + sine * localX + cosine * localY;
         };
 
-    float cx = dx + dw * 0.5f;
-    float cy = dy + dh * 0.5f;
+    rotatePoint(x0, y0);
+    rotatePoint(x1, y1);
+    rotatePoint(x2, y2);
+    rotatePoint(x3, y3);
 
-    rotate(x0, y0, cx, cy, angle);
-    rotate(x1, y1, cx, cy, angle);
-    rotate(x2, y2, cx, cy, angle);
-    rotate(x3, y3, cx, cy, angle);
+    const auto toNdcX = [&viewport](float x) { return 2.0f * x / viewport.Width - 1.0f; };
+    const auto toNdcY = [&viewport](float y) { return 1.0f - 2.0f * y / viewport.Height; };
 
-    // Convert to NDC (-1..1)
-    x0 = 2.0f * x0 / viewport.Width - 1.0f;
-    y0 = 1.0f - 2.0f * y0 / viewport.Height;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT mapResult = immediate_context->Map(
+        vertex_buffer.Get(),
+        0,
+        D3D11_MAP_WRITE_DISCARD,
+        0,
+        &mapped);
+    if (FAILED(mapResult) || !mapped.pData)
+        return;
 
-    x1 = 2.0f * x1 / viewport.Width - 1.0f;
-    y1 = 1.0f - 2.0f * y1 / viewport.Height;
+    vertex* vertices = static_cast<vertex*>(mapped.pData);
+    vertices[0].position = { toNdcX(x0), toNdcY(y0), 0.0f };
+    vertices[1].position = { toNdcX(x1), toNdcY(y1), 0.0f };
+    vertices[2].position = { toNdcX(x2), toNdcY(y2), 0.0f };
+    vertices[3].position = { toNdcX(x3), toNdcY(y3), 0.0f };
 
-    x2 = 2.0f * x2 / viewport.Width - 1.0f;
-    y2 = 1.0f - 2.0f * y2 / viewport.Height;
+    const DirectX::XMFLOAT4 tint(red, green, blue, alpha);
+    vertices[0].color = tint;
+    vertices[1].color = tint;
+    vertices[2].color = tint;
+    vertices[3].color = tint;
 
-    x3 = 2.0f * x3 / viewport.Width - 1.0f;
-    y3 = 1.0f - 2.0f * y3 / viewport.Height;
-
-    // Update vertex buffer BEFORE drawing
-    HRESULT hr{ S_OK };
-    D3D11_MAPPED_SUBRESOURCE mapped_subresource{};
-    hr = immediate_context->Map(vertex_buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped_subresource);
-    _ASSERT_EXPR(SUCCEEDED(hr), hr_trace(hr));
-
-    vertex* v = reinterpret_cast<vertex*>(mapped_subresource.pData);
-    if (v)
+    if (sw > 0.0f && sh > 0.0f && texture2d_desc.Width > 0 && texture2d_desc.Height > 0)
     {
-        v[0].position = { x0, y0, 0.0f };
-        v[1].position = { x1, y1, 0.0f };
-        v[2].position = { x2, y2, 0.0f };
-        v[3].position = { x3, y3, 0.0f };
+        const float textureWidth = static_cast<float>(texture2d_desc.Width);
+        const float textureHeight = static_cast<float>(texture2d_desc.Height);
+        const float u0 = sx / textureWidth;
+        const float v0 = sy / textureHeight;
+        const float u1 = (sx + sw) / textureWidth;
+        const float v1 = (sy + sh) / textureHeight;
 
-        v[0].color = v[1].color = v[2].color = v[3].color = { r, g, b, a };
-
-        // If you want sprite-sheet cropping, compute texcoords from sx,sy,sw,sh.
-        // If sx/sy/sw/sh are all 0, fall back to full texture.
-        if (sw > 0.0f && sh > 0.0f)
-        {
-            float u0 = sx / static_cast<float>(texture2d_desc.Width);
-            float v0 = sy / static_cast<float>(texture2d_desc.Height);
-            float u1 = (sx + sw) / static_cast<float>(texture2d_desc.Width);
-            float v1 = (sy + sh) / static_cast<float>(texture2d_desc.Height);
-
-            v[0].texcoord = { u0, v0 };
-            v[1].texcoord = { u1, v0 };
-            v[2].texcoord = { u0, v1 };
-            v[3].texcoord = { u1, v1 };
-        }
-        else
-        {
-            v[0].texcoord = { 0.0f, 0.0f };
-            v[1].texcoord = { 1.0f, 0.0f };
-            v[2].texcoord = { 0.0f, 1.0f };
-            v[3].texcoord = { 1.0f, 1.0f };
-        }
+        vertices[0].texcoord = { u0, v0 };
+        vertices[1].texcoord = { u1, v0 };
+        vertices[2].texcoord = { u0, v1 };
+        vertices[3].texcoord = { u1, v1 };
+    }
+    else
+    {
+        vertices[0].texcoord = { 0.0f, 0.0f };
+        vertices[1].texcoord = { 1.0f, 0.0f };
+        vertices[2].texcoord = { 0.0f, 1.0f };
+        vertices[3].texcoord = { 1.0f, 1.0f };
     }
 
     immediate_context->Unmap(vertex_buffer.Get(), 0);
 
-    // Bind SRV BEFORE draw
-    ID3D11ShaderResourceView* srv = shader_resoource_view.Get();
-    immediate_context->PSSetShaderResources(0, 1, &srv);
+    const UINT stride = sizeof(vertex);
+    const UINT offset = 0;
+    ID3D11Buffer* buffer = vertex_buffer.Get();
+    ID3D11ShaderResourceView* textureView = shader_resoource_view.Get();
 
-
-    // Set pipeline state
-    UINT stride{ sizeof(vertex) };
-    UINT offset{ 0 };
-    immediate_context->IASetVertexBuffers(0, 1, vertex_buffer.GetAddressOf(), &stride, &offset);
+    immediate_context->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
     immediate_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     immediate_context->IASetInputLayout(input_layout.Get());
     immediate_context->VSSetShader(vertex_shader.Get(), nullptr, 0);
     immediate_context->PSSetShader(pixel_shader.Get(), nullptr, 0);
-
-    // Draw LAST
+    immediate_context->PSSetShaderResources(0, 1, &textureView);
     immediate_context->Draw(4, 0);
 }
 
 void sprite::textout(
     ID3D11DeviceContext* immediate_context,
-    std::string s,
+    std::string text,
     float x, float y, float w, float h,
-    float r, float g, float b, float a
-)
+    float red, float green, float blue, float alpha)
 {
-    float sw = static_cast<float>(texture2d_desc.Width / 16);
-    float sh = static_cast<float>(texture2d_desc.Height / 16);
+    if (!immediate_context || texture2d_desc.Width == 0 || texture2d_desc.Height == 0)
+        return;
 
-    float carriage = 0.0f;
-    for (const char c : s)
+    const float cellWidth = static_cast<float>(texture2d_desc.Width) / 16.0f;
+    const float cellHeight = static_cast<float>(texture2d_desc.Height) / 16.0f;
+
+    float cursorX = x;
+    float cursorY = y;
+
+    for (const char character : text)
     {
+        if (character == '\n')
+        {
+            cursorX = x;
+            cursorY += h;
+            continue;
+        }
+
+        const unsigned char code = static_cast<unsigned char>(character);
         render(
             immediate_context,
-            x + carriage, y, w, h,
-            r, g, b, a,
+            cursorX,
+            cursorY,
+            w,
+            h,
+            red,
+            green,
+            blue,
+            alpha,
             0.0f,
-            sw * (c & 0x0F), sh * (c >> 4),
-            sw, sh
-        );
-        carriage += w;
+            cellWidth * static_cast<float>(code & 0x0F),
+            cellHeight * static_cast<float>((code >> 4) & 0x0F),
+            cellWidth,
+            cellHeight);
+
+        cursorX += w;
     }
 }
 
-sprite::~sprite()
-{
-}
+sprite::~sprite() = default;

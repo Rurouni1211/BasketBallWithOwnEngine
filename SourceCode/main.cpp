@@ -9,21 +9,52 @@ static Game gGame;
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
-// High-res timer
 static LARGE_INTEGER gFreq{};
 static LARGE_INTEGER gPrev{};
 
 static float GetDeltaTime()
 {
-    LARGE_INTEGER now;
+    LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    double dt = double(now.QuadPart - gPrev.QuadPart) / double(gFreq.QuadPart);
+
+    double dt = static_cast<double>(now.QuadPart - gPrev.QuadPart) /
+        static_cast<double>(gFreq.QuadPart);
     gPrev = now;
 
-    // clamp dt to avoid huge jumps when dragging window etc.
     if (dt < 0.0) dt = 0.0;
     if (dt > 0.033) dt = 0.033;
-    return (float)dt;
+    return static_cast<float>(dt);
+}
+
+static sprite* CreateAndLinkSprite(
+    framework& eng,
+    int slot,
+    const wchar_t* texture,
+    float x,
+    float y,
+    float width,
+    float height,
+    bool fontAtlas = false)
+{
+    sprite* spr = eng.create_sprite(texture);
+    if (!spr)
+        return nullptr;
+
+    spr->movex = x;
+    spr->movey = y;
+    spr->width = width;
+    spr->height = height;
+    spr->angel = 0.0f;
+    spr->r = 1.0f;
+    spr->g = 1.0f;
+    spr->b = 1.0f;
+    spr->a = 1.0f;
+    spr->visible = true;
+    spr->fontAtlas = fontAtlas;
+
+    // The engine owns the sprite after it is linked to a property slot.
+    eng.SetSprite(slot, spr);
+    return spr;
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow)
@@ -36,76 +67,67 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow)
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = CLASS_NAME;
-
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
-        0, CLASS_NAME, L"Basket Shooter (Stages 1-4)", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720,
-        NULL, NULL, hInstance, NULL
-    );
+        0,
+        CLASS_NAME,
+        L"Basket Shooter (Stages 1-4)",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1280,
+        720,
+        nullptr,
+        nullptr,
+        hInstance,
+        nullptr);
+
+    if (!hwnd)
+        return 0;
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 
-    // Engine
     g_Engine = new framework(hwnd);
-    SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)g_Engine);
+    SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(g_Engine));
 
-    // Create sprites AFTER device exists
     g_Engine->on_initialized = [&](framework& eng)
         {
-            const wchar_t* THROW_BALL_TEX = L"R:\\projects\\C++\\EngineTest\\EngineTestAgain\\Data\\sprite\\ball.png";
-            const wchar_t* HOOP_TEX = L"R:\\projects\\C++\\EngineTest\\EngineTestAgain\\Data\\sprite\\hoop.png";
-            const wchar_t* FONT_TEX = L"R:\\projects\\C++\\EngineTest\\EngineTestAgain\\Data\\font\\font.png"; // ← add your font texture
+            // Property-slot layout:
+            // 0 = background, 1 = hoop, 2 = basketball, 7 = font atlas/HUD.
+            CreateAndLinkSprite(eng, Game::SLOT_BACKGROUND,
+                L"Data\\sprite\\bg.jpg", 0.0f, 0.0f, 1280.0f, 720.0f);
 
-            sprite* throwBall = eng.create_sprite(THROW_BALL_TEX);
-            if (throwBall)
-            {
-                throwBall->movex = 220.0f;
-                throwBall->movey = 580.0f;
-                throwBall->angel = 0.0f;
-                throwBall->r = throwBall->g = throwBall->b = throwBall->a = 1.0f;
-                throwBall->visible = true;
-                eng.SetSprite(0, throwBall);
-            }
+            CreateAndLinkSprite(eng, Game::SLOT_HOOP,
+                L"Data\\sprite\\hoop.png", 930.0f, 110.0f, 185.0f, 185.0f);
 
-            sprite* hoop = eng.create_sprite(HOOP_TEX);
-            if (hoop)
-            {
-                hoop->movex = 1000.0f;
-                hoop->movey = 140.0f;
-                hoop->angel = 0.0f;
-                hoop->r = hoop->g = hoop->b = hoop->a = 1.0f;
-                hoop->visible = true;
-                eng.SetSprite(1, hoop);
-            }
+            CreateAndLinkSprite(eng, Game::SLOT_BALL,
+                L"Data\\sprite\\ball.png", 175.0f, 565.0f, 96.0f, 96.0f);
 
-            // Load font sprite for text rendering
-            sprite* fontSpr = eng.create_sprite(FONT_TEX);
-            if (fontSpr)
-            {
-                eng.SetSprite(7, fontSpr); // slot 7 for font
-                OutputDebugStringW(L"[Main] Font sprite loaded\n");
-            }
-            else
-            {
-                OutputDebugStringW(L"[Main] Failed to load font sprite\n");
-            }
+            CreateAndLinkSprite(eng, Game::SLOT_FONT,
+                L"Data\\font\\font.png", 0.0f, 0.0f, 0.0f, 0.0f, true);
 
-            // Pass font sprite to Game
-            gGame.Init(eng, throwBall, hoop, fontSpr, THROW_BALL_TEX);
+            gGame.Init(eng);
+
+            // HUD text is now rendered by the ILTD engine after its normal sprite pass
+            // and before Present(), so score/leaderboard text cannot be cleared away.
+            eng.on_render_overlay = [&](framework& engine, ID3D11DeviceContext* ctx)
+                {
+                    gGame.RenderHUD(engine, ctx);
+                };
         };
 
-    // Initialize engine ONCE
     if (!g_Engine->initialize())
+    {
+        delete g_Engine;
+        g_Engine = nullptr;
         return 0;
+    }
 
-    // Input
     Input input;
     input.Init();
 
-    // Timer init
     QueryPerformanceFrequency(&gFreq);
     QueryPerformanceCounter(&gPrev);
 
@@ -114,28 +136,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow)
 
     while (running)
     {
-        while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
+        while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
         {
             if (msg.message == WM_QUIT)
             {
                 running = false;
                 break;
             }
+
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
-        if (!running) break;
+
+        if (!running)
+            break;
 
         input.Update();
-        float dt = GetDeltaTime();
-
-        // Game logic
+        const float dt = GetDeltaTime();
         gGame.Update(dt, input, *g_Engine);
 
-        // Custom rendering for ball & hoop + debug
-        gGame.RenderCustom(*g_Engine, g_Engine->immediate_context.Get());
-
-        // Engine renders other sprites (thrown balls, etc.)
+        // One render path only. The engine clears, draws property-linked sprites,
+        // draws the HUD callback, and presents the frame.
         g_Engine->tick();
     }
 
@@ -143,20 +164,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow)
     delete g_Engine;
     g_Engine = nullptr;
 
-    return (int)msg.wParam;
+    return static_cast<int>(msg.wParam);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
-    framework* pEngine = reinterpret_cast<framework*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
-    if (pEngine)
-        return pEngine->handle_message(hwnd, uMsg, wParam, lParam);
+    framework* engine = reinterpret_cast<framework*>(
+        GetWindowLongPtr(hwnd, GWLP_USERDATA));
 
-    switch (uMsg)
+    if (engine)
+        return engine->handle_message(hwnd, uMsg, wParam, lParam);
+
+    if (uMsg == WM_DESTROY)
     {
-    case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
     }
+
     return DefWindowProc(hwnd, uMsg, wParam, lParam);
 }
