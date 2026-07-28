@@ -1,4 +1,4 @@
-﻿#include "framework.h"
+#include "framework.h"
 #include <commdlg.h>
 
 //std::unique_ptr<geometric_cube> geometric_cubes[1] = { nullptr };
@@ -201,9 +201,7 @@ bool framework::initialize() {
     ImGui::StyleColorsDark();
 #endif
 
-    if (on_initialized) {
-        on_initialized(*this);
-    }
+    OutputDebugStringW(L"[FIX V4] framework::initialize complete\n");
     return true;
 }
 
@@ -220,7 +218,7 @@ void framework::LoadSpriteFromFile(int spriteIndex) {
     ofn.hwndOwner = hwnd;
     ofn.lpstrFile = szFile;
     ofn.lpstrFile[0] = '\0';
-    ofn.nMaxFile = sizeof(szFile);
+    ofn.nMaxFile = _countof(szFile);
     ofn.lpstrFilter = L"Image Files\0*.jpg;*.png;*.bmp\0All Files\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrFileTitle = NULL;
@@ -233,6 +231,13 @@ void framework::LoadSpriteFromFile(int spriteIndex) {
         // Load the selected file into the sprite
         delete sprites[spriteIndex]; // Delete the old sprite if any
         sprites[spriteIndex] = new sprite(device.Get(), ofn.lpstrFile);
+        if (sprites[spriteIndex])
+        {
+            sprites[spriteIndex]->angel = 0.0f;
+            sprites[spriteIndex]->visible = true;
+            sprites[spriteIndex]->fontAtlas = (spriteIndex == 7);
+            spriteVisible[spriteIndex] = true;
+        }
         std::wstringstream ws;
         ws << L"Loaded sprite from file: " << ofn.lpstrFile << L" into index " << spriteIndex << L"\n";
         OutputDebugString(ws.str().c_str());
@@ -691,7 +696,31 @@ void framework::DeleteCapsule() {
 
 void framework::render(float elapsed_time)
 {
-    float clearColor[4] = { 0.05f, 0.1f, 0.3f, 1.0f }; // dark blue-ish background
+    int linkedSpriteCount = 0;
+    for (int i = 0; i < 8; ++i)
+        if (sprites[i]) ++linkedSpriteCount;
+
+    // FIX V4 build probe:
+    // RED   = this framework.cpp is running, but no sprite reached the engine slots.
+    // GREEN = sprites reached the slots, but the sprite draw path is failing.
+    // BLUE  = this replacement framework.cpp is NOT the file being compiled/linked.
+    float clearColor[4] =
+    {
+        linkedSpriteCount == 0 ? 0.85f : 0.05f,
+        linkedSpriteCount == 0 ? 0.03f : 0.45f,
+        0.03f,
+        1.0f
+    };
+
+    static bool probePrinted = false;
+    if (!probePrinted)
+    {
+        probePrinted = true;
+        wchar_t message[160]{};
+        swprintf_s(message, L"[FIX V4] framework::render active; linked sprites = %d\n", linkedSpriteCount);
+        OutputDebugStringW(message);
+    }
+
     immediate_context->ClearRenderTargetView(render_target_view.Get(), clearColor);
     immediate_context->ClearDepthStencilView(depth_stencil__view.Get(),
         D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
@@ -769,8 +798,8 @@ void framework::render(float elapsed_time)
     }
     // Draw game HUD after the engine has cleared and rendered normal sprites,
     // but before Present(). This fixes HUD/text being erased by the next clear.
-    if (on_render_overlay)
-        on_render_overlay(*this, immediate_context.Get());
+    if (render_overlay_callback)
+        render_overlay_callback(*this, immediate_context.Get());
 
 #ifdef USE_IMGUI
     ImGui::Render();
@@ -832,17 +861,28 @@ sprite* framework::create_sprite(const wchar_t* filename) {
 }
 
 
+void framework::SetRenderOverlayCallback(
+    std::function<void(framework&, ID3D11DeviceContext*)> callback)
+{
+    render_overlay_callback = callback;
+    OutputDebugStringW(L"[FIX V4] overlay callback registered\n");
+}
+
+
 void framework::SetSprite(int index, sprite* s) {
     wchar_t buf[256];
     swprintf_s(buf, L"[Engine] SetSprite index=%d ptr=%p\n", index, s);
     OutputDebugStringW(buf);
     if (index >= 0 && index < 8) {
-        // If an image already exists there, delete it first
-        if (sprites[index]) {
+        // Do not delete the object when the same pointer is assigned again.
+        if (sprites[index] != s)
+        {
             delete sprites[index];
+            sprites[index] = s;
         }
-        sprites[index] = s;
         spriteVisible[index] = (s != nullptr);
+        if (s)
+            s->visible = true;
     }
 }
 void framework::tick()
@@ -895,37 +935,70 @@ framework::~framework()
 
 
 // Simple colored line (no thickness control, but good enough for debug)
-void framework::DrawDebugLine(float x1, float y1, float x2, float y2,
-    float r, float g, float b, float a)
+void framework::DrawDebugLine(
+    float x1,
+    float y1,
+    float x2,
+    float y2,
+    float r,
+    float g,
+    float b,
+    float a)
 {
-    // For real line drawing you'd use a line list or geometry shader,
-    // but for quick debug you can abuse sprite rendering with thin scale
+    sprite* lineSprite = sprites[6];
 
-    // Option A: use a 1-pixel white sprite scaled horizontally
-    // (assuming you have a white 1x1 texture or use any sprite and set color)
+    if (!lineSprite)
+        return;
 
-    if (!sprites[6]) return;
-    sprite* debugLine = sprites[6];
+    const float dx = x2 - x1;
+    const float dy = y2 - y1;
 
-    float dx = x2 - x1;
-    float dy = y2 - y1;
-    float len = std::sqrt(dx * dx + dy * dy);
-    if (len < 1.0f) return;
+    const float length =
+        std::sqrt(dx * dx + dy * dy);
 
-    float angle = std::atan2(dy, dx) * 180.0f / 3.14159f;
+    if (length < 1.0f)
+        return;
 
-    debugLine->r = r; debugLine->g = g; debugLine->b = b; debugLine->a = a;
-    debugLine->angel = angle;
+    // sprite::render uses radians, not degrees.
+    const float angle =
+        std::atan2(dy, dx);
 
-    debugLine->movex = (x1 + x2) * 0.5f;
-    debugLine->movey = (y1 + y2) * 0.5f;
+    const float thickness = 8.0f;
 
-    debugLine->render(immediate_context.Get(),
-        debugLine->movex, debugLine->movey,
-        len, 4.0f,     // length × thin height
-        r, g, b, a,
+    const float centerX =
+        (x1 + x2) * 0.5f;
+
+    const float centerY =
+        (y1 + y2) * 0.5f;
+
+    // render() expects the unrotated rectangle's top-left position.
+    const float drawX =
+        centerX - length * 0.5f;
+
+    const float drawY =
+        centerY - thickness * 0.5f;
+
+    lineSprite->movex = drawX;
+    lineSprite->movey = drawY;
+    lineSprite->width = length;
+    lineSprite->height = thickness;
+    lineSprite->angel = angle;
+
+    lineSprite->render(
+        immediate_context.Get(),
+        drawX,
+        drawY,
+        length,
+        thickness,
+        r,
+        g,
+        b,
+        a,
         angle,
-        0, 0, 0, 0);
+        0.0f,
+        0.0f,
+        0.0f,
+        0.0f);
 }
 
 // Circle approximation using multiple line segments

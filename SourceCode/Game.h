@@ -16,6 +16,7 @@ struct Game
     static constexpr int SLOT_BACKGROUND = 0;
     static constexpr int SLOT_HOOP = 1;
     static constexpr int SLOT_BALL = 2;
+    static constexpr int SLOT_AIM_LINE = 6;
     static constexpr int SLOT_FONT = 7;
 
     float W = 1280.0f;
@@ -257,6 +258,53 @@ struct Game
     inline void RenderHUD(framework& eng, ID3D11DeviceContext* ctx)
     {
         if (!ctx) return;
+
+        if (!ballFlying && playerBall && playerBall->visible)
+        {
+            constexpr float PI = 3.1415926535f;
+
+            const float radians =
+                aimDegrees * PI / 180.0f;
+
+            const float directionX = std::cos(radians);
+            const float directionY = -std::sin(radians);
+
+            const float ballCenterX =
+                playerBall->movex + playerBall->width * 0.5f;
+
+            const float ballCenterY =
+                playerBall->movey + playerBall->height * 0.5f;
+
+            // Begin at the edge of the basketball.
+            const float startOffset =
+                playerBall->width * 0.48f;
+
+            const float startX =
+                ballCenterX + directionX * startOffset;
+
+            const float startY =
+                ballCenterY + directionY * startOffset;
+
+            // Line becomes slightly longer while charging.
+            const float lineLength =
+                240.0f + throwPower * 100.0f;
+
+            const float endX =
+                startX + directionX * lineLength;
+
+            const float endY =
+                startY + directionY * lineLength;
+
+            eng.DrawDebugLine(
+                startX,
+                startY,
+                endX,
+                endY,
+                1.0f,  // red
+                0.9f,  // green
+                0.1f,  // blue
+                1.0f); // alpha
+        }
 
         // Always use the font linked in engine property slot 7.
         fontSprite = eng.GetSprite(SLOT_FONT);

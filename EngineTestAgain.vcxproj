@@ -165,7 +165,10 @@
     <ClCompile Include="ILTD-Engine\framework.cpp" />
     <ClCompile Include="ILTD-Engine\geometric_primitive.cpp" />
     <ClCompile Include="ILTD-Engine\input.cpp" />
-    <ClCompile Include="ILTD-Engine\main.cpp" />
+    <ClCompile Include="ILTD-Engine\main.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="ILTD-Engine\shader.cpp" />
     <ClCompile Include="ILTD-Engine\skinned_mesh.cpp" />
     <ClCompile Include="ILTD-Engine\sprite.cpp" />

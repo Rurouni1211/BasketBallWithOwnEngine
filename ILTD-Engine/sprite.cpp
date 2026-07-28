@@ -128,8 +128,8 @@ namespace
 
         std::wstringstream message;
         message << L"[sprite] Could not load texture: "
-            << (filename ? filename : L"<null>")
-            << L" (HRESULT 0x" << std::hex << static_cast<unsigned long>(lastError) << L")";
+                << (filename ? filename : L"<null>")
+                << L" (HRESULT 0x" << std::hex << static_cast<unsigned long>(lastError) << L")";
         DebugLine(message.str());
         return lastError;
     }
@@ -333,6 +333,18 @@ void sprite::render(
     float angle,
     float sx, float sy, float sw, float sh)
 {
+    static bool firstRenderCall = true;
+    if (firstRenderCall)
+    {
+        firstRenderCall = false;
+        wchar_t message[512]{};
+        swprintf_s(message,
+            L"[FIX V3] sprite::render reached ctx=%p vb=%p layout=%p vs=%p ps=%p srv=%p size=(%.1f, %.1f)\n",
+            immediate_context, vertex_buffer.Get(), input_layout.Get(), vertex_shader.Get(),
+            pixel_shader.Get(), shader_resoource_view.Get(), dw, dh);
+        OutputDebugStringW(message);
+    }
+
     if (!immediate_context ||
         !vertex_buffer ||
         !input_layout ||
@@ -365,12 +377,12 @@ void sprite::render(
     const float sine = std::sin(angle);
 
     const auto rotatePoint = [centerX, centerY, cosine, sine](float& x, float& y)
-        {
-            const float localX = x - centerX;
-            const float localY = y - centerY;
-            x = centerX + cosine * localX - sine * localY;
-            y = centerY + sine * localX + cosine * localY;
-        };
+    {
+        const float localX = x - centerX;
+        const float localY = y - centerY;
+        x = centerX + cosine * localX - sine * localY;
+        y = centerY + sine * localX + cosine * localY;
+    };
 
     rotatePoint(x0, y0);
     rotatePoint(x1, y1);
@@ -443,14 +455,38 @@ void sprite::render(
 void sprite::textout(
     ID3D11DeviceContext* immediate_context,
     std::string text,
-    float x, float y, float w, float h,
-    float red, float green, float blue, float alpha)
+    float x,
+    float y,
+    float w,
+    float h,
+    float red,
+    float green,
+    float blue,
+    float alpha)
 {
-    if (!immediate_context || texture2d_desc.Width == 0 || texture2d_desc.Height == 0)
+    if (!immediate_context ||
+        texture2d_desc.Width == 0 ||
+        texture2d_desc.Height == 0)
+    {
         return;
+    }
 
-    const float cellWidth = static_cast<float>(texture2d_desc.Width) / 16.0f;
-    const float cellHeight = static_cast<float>(texture2d_desc.Height) / 16.0f;
+    // Your font.png:
+    // 128 x 72 pixels
+    // 16 columns x 6 rows
+    // Each character is 8 x 12 pixels
+    constexpr int FONT_COLUMNS = 16;
+    constexpr int FONT_ROWS = 6;
+    constexpr int FIRST_CHARACTER = 32;
+    constexpr int LAST_CHARACTER = 126;
+
+    const float cellWidth =
+        static_cast<float>(texture2d_desc.Width) /
+        static_cast<float>(FONT_COLUMNS);
+
+    const float cellHeight =
+        static_cast<float>(texture2d_desc.Height) /
+        static_cast<float>(FONT_ROWS);
 
     float cursorX = x;
     float cursorY = y;
@@ -464,7 +500,39 @@ void sprite::textout(
             continue;
         }
 
-        const unsigned char code = static_cast<unsigned char>(character);
+        const unsigned char code =
+            static_cast<unsigned char>(character);
+
+        // Ignore unsupported characters.
+        if (code < FIRST_CHARACTER || code > LAST_CHARACTER)
+        {
+            cursorX += w;
+            continue;
+        }
+
+        // Space is the first blank cell.
+        if (code == ' ')
+        {
+            cursorX += w;
+            continue;
+        }
+
+        // The font atlas begins at ASCII 32, not ASCII 0.
+        const int characterIndex =
+            static_cast<int>(code) - FIRST_CHARACTER;
+
+        const int column =
+            characterIndex % FONT_COLUMNS;
+
+        const int row =
+            characterIndex / FONT_COLUMNS;
+
+        const float sourceX =
+            static_cast<float>(column) * cellWidth;
+
+        const float sourceY =
+            static_cast<float>(row) * cellHeight;
+
         render(
             immediate_context,
             cursorX,
@@ -476,8 +544,8 @@ void sprite::textout(
             blue,
             alpha,
             0.0f,
-            cellWidth * static_cast<float>(code & 0x0F),
-            cellHeight * static_cast<float>((code >> 4) & 0x0F),
+            sourceX,
+            sourceY,
             cellWidth,
             cellHeight);
 

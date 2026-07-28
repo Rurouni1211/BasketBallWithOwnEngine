@@ -46,13 +46,12 @@ class framework
 public:
     CONST HWND hwnd;
 
-    // --- ADD THIS SECTION ---
-    // Callback for when initialization is done.
-    std::function<void(framework&)> on_initialized;
-
-    // Called by the engine after normal sprites are drawn and before Present().
-    // Use this for HUD text that is backed by an engine sprite/font property.
-    std::function<void(framework&, ID3D11DeviceContext*)> on_render_overlay;
+    // Register a HUD/overlay callback through a real member function.
+    // Do not assign a public std::function field from the game project: if the
+    // game and engine accidentally include different framework.h copies, the
+    // class-member offsets can differ and silently corrupt/lose the callback.
+    void SetRenderOverlayCallback(
+        std::function<void(framework&, ID3D11DeviceContext*)> callback);
 
     // Helper to set sprite from main.cpp
     // ------------------------
@@ -204,11 +203,10 @@ public:
     void render(float elapsed_time);
     bool uninitialize();
     high_resolution_timer tictoc;
-    bool debugDrawEnabled = true;
+    bool debugDrawEnabled = false;
     sprite* GetSprite(int index) const;
 private:
-
-
+    std::function<void(framework&, ID3D11DeviceContext*)> render_overlay_callback;
 
     void LoadSpriteFromFile(int spriteIndex);
     void CreateNewSprite(int spriteIndex);
